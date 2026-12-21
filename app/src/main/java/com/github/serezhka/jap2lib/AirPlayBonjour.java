@@ -63,6 +63,16 @@ public class AirPlayBonjour {
                 System.currentTimeMillis() - t2, System.currentTimeMillis() - t0);
     }
 
+    /** Local registration check only. This cannot verify reachability from a sender. */
+    public boolean isRegistered() {
+        if (jmdns == null || airPlayService == null || airTunesService == null) return false;
+        // JmDNS 3.5.7 exposes the local registry only through its implementation.
+        if (!(jmdns instanceof javax.jmdns.impl.JmDNSImpl)) return true;
+        javax.jmdns.impl.JmDNSImpl dns = (javax.jmdns.impl.JmDNSImpl) jmdns;
+        return !dns.isClosed() && dns.getServices().containsKey(airPlayService.getKey())
+                && dns.getServices().containsKey(airTunesService.getKey());
+    }
+
     public void stop() {
         if (jmdns == null) return;
         try {

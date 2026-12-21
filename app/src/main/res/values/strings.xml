@@ -10,7 +10,7 @@
     <string name="btn_start">Start Service</string>
     <string name="btn_stop">Stop Service</string>
     <string name="status_idle">Status: Idle</string>
-    <string name="status_running">Status: Running</string>
+    <string name="status_running">Ready</string>
     <string name="status_connected">Status: Connected</string>
 
     <!-- Signature line on the idle overlay -->
@@ -19,4 +19,7 @@
     <!-- Shown in the system notification settings for this app -->
     <string name="notification_channel_name">AirPlay Service</string>
     <string name="notification_channel_desc">Keeps AirPlay receiver running</string>
+    <string name="status_waiting">Waiting for network</string>
+    <string name="status_starting">Starting</string>
+    <string name="status_error">Receiver error · retrying</string>
 </resources>

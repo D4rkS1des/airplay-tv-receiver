@@ -30,6 +30,19 @@ public class AirPlayServer {
         controlServer.start();
     }
 
+    public boolean isListening() {
+        return controlServer.isListening();
+    }
+
+    public boolean isRegistered() {
+        return airPlayBonjour.isRegistered();
+    }
+
+    public void refreshDiscovery() throws Exception {
+        airPlayBonjour.stop();
+        airPlayBonjour.start(airPlayPort, airTunesPort);
+    }
+
     public void stop() {
         Log.i(TAG, "Stopping AirPlay server...");
         try { airPlayBonjour.stop(); } catch (Exception e) { Log.w(TAG, "Error stopping bonjour", e); }

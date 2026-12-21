@@ -39,7 +39,15 @@ public class MainActivity extends AppCompatActivity implements SurfaceHolder.Cal
     private Button btnToggle;
     private TextView statusText;
     private TextView ipText;
-    private boolean serverRunning = false;
+    private final AirPlayService.Listener listener = this::renderState;
+
+    private void renderState(ReceiverState state) {
+        btnToggle.setText(state == ReceiverState.STOPPED ? R.string.btn_start : R.string.btn_stop);
+        String size = state == ReceiverState.STREAMING && videoWidth > 0
+                ? " · " + videoWidth + "x" + videoHeight : "";
+        statusText.setText(getString(state.label) + size);
+        displayIpAddress();
+    }
     /** Set when the user stops the server by hand, so returning to the app does not restart it. */
     private boolean userStopped = false;
     private int videoWidth;
@@ -97,8 +105,7 @@ public class MainActivity extends AppCompatActivity implements SurfaceHolder.Cal
                 mirrorFrame.setVisibility(View.GONE);
                 controls.removeCallbacks(hideControls);
                 controls.setVisibility(View.VISIBLE);
-                statusText.setText(serverRunning ? getString(R.string.status_running)
-                        : getString(R.string.status_idle));
+                renderState(AirPlayService.state());
                 if (autoLaunched) {
                     // Opened for this session only: hand the screen back to whatever was on it.
                     // The receiver keeps running in the background service.
@@ -111,7 +118,7 @@ public class MainActivity extends AppCompatActivity implements SurfaceHolder.Cal
             videoWidth = width;
             videoHeight = height;
             applyVideoAspectRatio();
-            statusText.setText(getString(R.string.status_connected) + " · " + width + "x" + height);
+            renderState(AirPlayService.state());
             if (firstFrame) {
                 // A mirroring session just began: give the whole screen to the video
                 background.setVisibility(View.GONE);
@@ -151,6 +158,7 @@ public class MainActivity extends AppCompatActivity implements SurfaceHolder.Cal
     protected void onStart() {
         super.onStart();
         sVisible = true;
+        AirPlayService.observe(listener);
         if (!userStopped) {
             startServer();
         }
@@ -160,6 +168,7 @@ public class MainActivity extends AppCompatActivity implements SurfaceHolder.Cal
     protected void onStop() {
         super.onStop();
         sVisible = false;
+        AirPlayService.removeListener(listener);
         // The receiver deliberately keeps running: it lives in the background service and will
         // bring this screen back when the next sender connects.
         Log.i(TAG, "Activity no longer visible, receiver stays up in the background");
@@ -270,7 +279,7 @@ public class MainActivity extends AppCompatActivity implements SurfaceHolder.Cal
     }
 
     private void toggleServer() {
-        if (!serverRunning) {
+        if (AirPlayService.state() == ReceiverState.STOPPED) {
             userStopped = false;
             startServer();
         } else {
@@ -281,11 +290,6 @@ public class MainActivity extends AppCompatActivity implements SurfaceHolder.Cal
 
     private void startServer() {
         AirPlayService.start(this);
-
-        serverRunning = true;
-        btnToggle.setText(R.string.btn_stop);
-        statusText.setText(R.string.status_running);
-        displayIpAddress();
     }
 
     private void stopServer() {
@@ -293,11 +297,8 @@ public class MainActivity extends AppCompatActivity implements SurfaceHolder.Cal
         // torn down, when starting a service would be treated as a background start
         stopService(new Intent(this, AirPlayService.class));
 
-        serverRunning = false;
         videoWidth = 0;
         videoHeight = 0;
-        btnToggle.setText(R.string.btn_start);
-        statusText.setText(R.string.status_idle);
         controls.setVisibility(View.VISIBLE);
         background.setVisibility(View.VISIBLE);
         mirrorFrame.setVisibility(View.GONE);

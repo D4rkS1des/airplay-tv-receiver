@@ -116,6 +116,10 @@ public class RtspControlServer {
         Log.i(TAG, "Netty RTSP control server listening on port " + airTunesPort);
     }
 
+    boolean isListening() {
+        return serverChannel != null && serverChannel.isActive();
+    }
+
     public void stop() {
         endVideo();
         endAudio();
@@ -144,6 +148,7 @@ public class RtspControlServer {
             Log.i(TAG, "Ending the video session");
             mirroring.stop();
         }
+        callback.onSessionEnded();
         VideoHolder.notifySessionEnded();
     }
 

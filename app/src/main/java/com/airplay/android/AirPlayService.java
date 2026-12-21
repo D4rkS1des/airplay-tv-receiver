@@ -5,6 +5,8 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.content.BroadcastReceiver;
+import android.content.IntentFilter;
 import android.content.Context;
 import android.content.Intent;
 import android.net.ConnectivityManager;
@@ -55,7 +57,49 @@ public class AirPlayService extends Service {
      * and the new start would be dropped as a duplicate.
      */
     private static final ExecutorService LIFECYCLE = Executors.newSingleThreadExecutor();
-    private static AirPlayServer sServer;
+    private AirPlayServer receiver;
+    private volatile VideoCallback session;
+    private boolean refreshPending;
+    private static ReceiverState current = ReceiverState.STOPPED;
+    interface Listener { void changed(ReceiverState state); }
+    private static final java.util.Set<Listener> listeners = new java.util.HashSet<>();
+
+    // All observers and UI updates run on the main looper.
+    static ReceiverState state() { return current; }
+    static void observe(Listener listener) {
+        listeners.add(listener);
+        listener.changed(current);
+    }
+    static void removeListener(Listener listener) { listeners.remove(listener); }
+
+    private String notificationText() {
+        return configuredServerName + " · " + getString(current.label);
+    }
+
+    private void publish(ReceiverState state) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post(() -> publish(state));
+            return;
+        }
+        if (!wanted && state != ReceiverState.STOPPED) return;
+        if (state == current && state == ReceiverState.WAITING) return;
+        current = state;
+        if (wanted) updateNotification(notificationText());
+        for (Listener listener : new java.util.ArrayList<>(listeners)) listener.changed(state);
+    }
+
+    private void publishReady(VideoCallback source) {
+        mainHandler.post(() -> {
+            if (session == source) publish(ReceiverState.READY.onStreamChanged(source.streaming));
+        });
+    }
+
+    private final BroadcastReceiver wakeReceiver = new BroadcastReceiver() {
+        @Override public void onReceive(Context context, Intent intent) {
+            LIFECYCLE.execute(() -> refreshPending = true);
+            scheduleNetworkReconciliation();
+        }
+    };
 
     private WifiManager.MulticastLock multicastLock;
     private WifiManager.WifiLock wifiLock;
@@ -78,6 +122,7 @@ public class AirPlayService extends Service {
         super.onCreate();
         sAppContext = getApplicationContext();
         createNotificationChannel();
+        registerReceiver(wakeReceiver, new IntentFilter(Intent.ACTION_SCREEN_ON));
     }
 
     /**
@@ -100,16 +145,20 @@ public class AirPlayService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        String serverName = resolveServiceName(this);
-        String deviceId = resolveDeviceId(this);
-        configuredServerName = serverName;
-        configuredDeviceId = deviceId;
-        startForeground(NOTIFICATION_ID, buildNotification(serverName + " · starting"));
+        if (!wanted) {
+            configuredServerName = resolveServiceName(this);
+            configuredDeviceId = resolveDeviceId(this);
+        }
+        current = current.onStartCommand();
+        startForeground(NOTIFICATION_ID, buildNotification(notificationText()));
+        if (wanted) return START_STICKY;
 
-        sWanted = true;
+        wanted = true;
+        publish(ReceiverState.STARTING);
+        mainHandler.postDelayed(networkHealthCheck, NETWORK_HEALTH_INTERVAL_MS);
         acquireLocks();
         watchNetwork();
-        LIFECYCLE.submit(() -> startServer(serverName, deviceId));
+        LIFECYCLE.execute(this::reconcileNetwork);
         // Sticky: if the system ever kills the process for memory, it is brought back
         return START_STICKY;
     }
@@ -163,12 +212,11 @@ public class AirPlayService extends Service {
     }
 
     /** Runs on {@link #LIFECYCLE}. */
-    private void startServer(String serverName, String deviceId) {
-        if (sServer != null) {
-            Log.i(TAG, "Server already running, ignoring duplicate start");
-            return;
-        }
-        if (!sWanted) return;
+    private void startServer(LocalNetworkSelector.Endpoint endpoint) {
+        if (!wanted) return;
+        String serverName = configuredServerName;
+        String deviceId = configuredDeviceId;
+        publish(ReceiverState.STARTING);
         AirPlayServer server = null;
         try {
             // Build the Ed25519 identity keypair off to one side while mDNS comes up and the
@@ -177,56 +225,52 @@ public class AirPlayService extends Service {
             // this finishes simply waits on the same one-time build rather than starting a second.
             new Thread(AirPlay::prewarmCrypto, "airplay-crypto-prewarm").start();
 
-            LocalNetworkSelector.Endpoint endpoint = LocalNetworkSelector.find(
-                    getSystemService(ConnectivityManager.class));
-            if (endpoint == null) {
-                throw new IllegalStateException("No local Wi-Fi or Ethernet network with an IPv4 address yet");
-            }
             AirPlayBonjour.setPreferredAddress(endpoint.address);
             lastEndpointKey = endpoint.key();
-            server = new AirPlayServer(serverName, deviceId, 7000, 5000, new VideoCallback());
+            session = new VideoCallback();
+            server = new AirPlayServer(serverName, deviceId, 7000, 5000, session);
             server.start();
-            sServer = server;
-            MAIN.removeCallbacks(retryStart);
+            receiver = server;
+            mainHandler.removeCallbacks(retryStart);
             Log.i(TAG, "AirPlay server started as '" + serverName + "' (id " + deviceId + ")");
-            updateNotification(serverName + " · ready");
+            refreshPending = false;
+            publishReady(session);
         } catch (Exception e) {
-            // Typically no IPv4 address yet: at boot Wi-Fi comes up after BOOT_COMPLETED. Keep
-            // retrying while the service is alive instead of giving up until the app is opened.
+            session = null;
             Log.e(TAG, "Failed to start AirPlay server, retrying in " + RETRY_DELAY_MS + "ms", e);
             // Undo a half start (mDNS registered, RTSP port failed) so the retry starts clean
             if (server != null) {
                 try { server.stop(); } catch (Exception ignored) { /* best effort */ }
             }
-            updateNotification(serverName + " · waiting for network");
+            publish(ReceiverState.ERROR);
             scheduleRetry();
         }
     }
 
     private static final long RETRY_DELAY_MS = 5000;
-    private static final Handler MAIN = new Handler(Looper.getMainLooper());
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
     /** True between onStartCommand and onDestroy: the receiver is supposed to be up. */
-    private static volatile boolean sWanted;
+    private volatile boolean wanted;
 
     private final Runnable retryStart = new Runnable() {
         @Override
         public void run() {
-            if (sWanted) {
-                LIFECYCLE.submit(() -> startServer(configuredServerName, configuredDeviceId));
+            if (wanted) {
+                LIFECYCLE.execute(AirPlayService.this::reconcileNetwork);
             }
         }
     };
 
     private void scheduleRetry() {
-        MAIN.removeCallbacks(retryStart);
-        MAIN.postDelayed(retryStart, RETRY_DELAY_MS);
+        mainHandler.removeCallbacks(retryStart);
+        mainHandler.postDelayed(retryStart, RETRY_DELAY_MS);
     }
 
     private ConnectivityManager.NetworkCallback networkCallback;
     private String configuredServerName;
     private String configuredDeviceId;
     /** Physical network identity, interface and address used by the running server. */
-    private volatile String lastEndpointKey;
+    private String lastEndpointKey;
 
     private static final long NETWORK_SETTLE_DELAY_MS = 750;
     private static final long NETWORK_HEALTH_INTERVAL_MS = 30_000;
@@ -241,49 +285,59 @@ public class AirPlayService extends Service {
     private final Runnable networkHealthCheck = new Runnable() {
         @Override
         public void run() {
-            if (!sWanted) return;
+            if (!wanted) return;
             LIFECYCLE.submit(AirPlayService.this::reconcileNetwork);
-            MAIN.postDelayed(this, NETWORK_HEALTH_INTERVAL_MS);
+            mainHandler.postDelayed(this, NETWORK_HEALTH_INTERVAL_MS);
         }
     };
 
     private void scheduleNetworkReconciliation() {
-        MAIN.removeCallbacks(reconcileNetworks);
-        MAIN.postDelayed(reconcileNetworks, NETWORK_SETTLE_DELAY_MS);
+        mainHandler.removeCallbacks(reconcileNetworks);
+        mainHandler.postDelayed(reconcileNetworks, NETWORK_SETTLE_DELAY_MS);
     }
 
     /** Runs on {@link #LIFECYCLE}. */
     private void reconcileNetwork() {
-        if (!sWanted) return;
-        LocalNetworkSelector.Endpoint endpoint = LocalNetworkSelector.find(
-                getSystemService(ConnectivityManager.class));
-        String endpointKey = endpoint == null ? null : endpoint.key();
-        if (endpointKey == null) {
-            if (sServer != null) {
-                Log.i(TAG, "Local network lost, stopping the receiver until it returns");
-                stopServer();
-                updateNotification(configuredServerName + " · waiting for network");
+        if (!wanted) return;
+        try {
+            LocalNetworkSelector.Endpoint endpoint = LocalNetworkSelector.find(
+                    getSystemService(ConnectivityManager.class));
+            ReceiverState.Action action = ReceiverState.decide(
+                    receiver == null ? null : lastEndpointKey, endpoint == null ? null : endpoint.key(),
+                    receiver != null && receiver.isListening(),
+                    refreshPending || (receiver != null && !receiver.isRegistered()));
+            switch (action) {
+                case WAIT:
+                    publish(ReceiverState.WAITING);
+                    stopServer();
+                    scheduleRetry();
+                    break;
+                case RESTART:
+                    publish(ReceiverState.STARTING);
+                    stopServer();
+                    startServer(endpoint);
+                    break;
+                case START:
+                    startServer(endpoint);
+                    break;
+                case REFRESH:
+                    // Rebind only mDNS after wake, preserving existing RTSP sessions.
+                    receiver.refreshDiscovery();
+                    refreshPending = false;
+                    mainHandler.removeCallbacks(retryStart);
+                    publishReady(session);
+                    break;
+                case KEEP:
+                    break;
             }
-            lastEndpointKey = null;
-            return;
-        }
-        if (sServer == null) {
-            startServer(configuredServerName, configuredDeviceId);
-            return;
-        }
-        if (!endpointKey.equals(lastEndpointKey)) {
-            Log.i(TAG, "Local network changed " + lastEndpointKey + " -> " + endpointKey
-                    + ", restarting the receiver");
-            stopServer();
-            startServer(configuredServerName, configuredDeviceId);
+        } catch (Exception e) {
+            Log.e(TAG, "Network recovery failed", e);
+            refreshPending = true;
+            publish(ReceiverState.ERROR);
+            scheduleRetry();
         }
     }
 
-    /**
-     * Watch every network, not just the default one. A VPN becomes the default when it connects,
-     * but AirPlay must stay on the underlying Wi-Fi/Ethernet network. Any physical reconnect is
-     * reconciled after a short settling delay, including one that receives the same IP as before.
-     */
     private void watchNetwork() {
         ConnectivityManager cm = getSystemService(ConnectivityManager.class);
         if (cm == null || networkCallback != null) return;
@@ -310,8 +364,6 @@ public class AirPlayService extends Service {
         };
         try {
             cm.registerNetworkCallback(new NetworkRequest.Builder().build(), networkCallback);
-            MAIN.removeCallbacks(networkHealthCheck);
-            MAIN.postDelayed(networkHealthCheck, NETWORK_HEALTH_INTERVAL_MS);
         } catch (Exception e) {
             Log.w(TAG, "Could not watch the network", e);
             networkCallback = null;
@@ -319,9 +371,10 @@ public class AirPlayService extends Service {
     }
 
     /** Runs on {@link #LIFECYCLE}. */
-    private static void stopServer() {
-        AirPlayServer server = sServer;
-        sServer = null;
+    private void stopServer() {
+        session = null;
+        AirPlayServer server = receiver;
+        receiver = null;
         if (server == null) return;
         server.stop();
         Log.i(TAG, "AirPlay server stopped");
@@ -367,14 +420,16 @@ public class AirPlayService extends Service {
     @Override
     public void onDestroy() {
         super.onDestroy();
-        sWanted = false;
-        MAIN.removeCallbacksAndMessages(null);
+        wanted = false;
+        unregisterReceiver(wakeReceiver);
+        publish(ReceiverState.STOPPED);
+        mainHandler.removeCallbacksAndMessages(null);
         if (networkCallback != null) {
             ConnectivityManager cm = getSystemService(ConnectivityManager.class);
             try { if (cm != null) cm.unregisterNetworkCallback(networkCallback); } catch (Exception e) { /* ignore */ }
             networkCallback = null;
         }
-        LIFECYCLE.submit(AirPlayService::stopServer);
+        LIFECYCLE.execute(this::stopServer);
         releaseLocks();
         Log.i(TAG, "AirPlay service destroyed");
     }
@@ -417,7 +472,20 @@ public class AirPlayService extends Service {
                 .build();
     }
 
-    private static class VideoCallback implements VideoCallbackInterface {
+    private final class VideoCallback implements VideoCallbackInterface {
+        volatile boolean streaming;
+
+        private void setStreaming(boolean active) {
+            if (streaming == active) return;
+            streaming = active;
+            mainHandler.post(() -> {
+                ReceiverState next = current.onStreamChanged(streaming);
+                if (session == this && current != next) publish(next);
+            });
+        }
+
+        @Override public void onSessionEnded() { setStreaming(false); }
+
         @Override
         public void onVideo(byte[] video, long ptsUs) {
             VideoHolder.onVideoData(video, ptsUs);
@@ -441,6 +509,7 @@ public class AirPlayService extends Service {
 
         @Override
         public void onSpsPps(byte[] spsPps) {
+            setStreaming(true);
             VideoHolder.onSpsPpsData(spsPps);
             bringUiForward();
         }
