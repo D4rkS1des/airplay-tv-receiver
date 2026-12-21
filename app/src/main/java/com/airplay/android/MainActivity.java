@@ -3,6 +3,7 @@ package com.airplay.android;
 import android.Manifest;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.net.ConnectivityManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.util.Log;
@@ -21,10 +22,6 @@ import android.widget.TextView;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
-
-import java.net.Inet4Address;
-import java.net.NetworkInterface;
-import java.util.Collections;
 
 public class MainActivity extends AppCompatActivity implements SurfaceHolder.Callback {
 
@@ -180,20 +177,13 @@ public class MainActivity extends AppCompatActivity implements SurfaceHolder.Cal
 
     private String getLocalIpAddress() {
         try {
-            for (NetworkInterface intf : Collections.list(NetworkInterface.getNetworkInterfaces())) {
-                // p2p0 is Wi-Fi Direct (Miracast) on its own subnet, not the LAN address
-                String name = intf.getName();
-                if (name.startsWith("p2p") || name.startsWith("dummy")) continue;
-                for (java.net.InetAddress addr : Collections.list(intf.getInetAddresses())) {
-                    if (!addr.isLoopbackAddress() && addr instanceof Inet4Address) {
-                        return addr.getHostAddress();
-                    }
-                }
-            }
+            LocalNetworkSelector.Endpoint endpoint = LocalNetworkSelector.find(
+                    (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE));
+            return endpoint == null ? null : endpoint.address.getHostAddress();
         } catch (Exception e) {
             Log.e(TAG, "Error getting IP", e);
+            return null;
         }
-        return null;
     }
 
     /**

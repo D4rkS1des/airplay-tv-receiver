@@ -7,8 +7,8 @@
 > - **Always available.** The receiver runs as a foreground service from boot (`BOOT_COMPLETED`, `MY_PACKAGE_REPLACED`, `START_STICKY`) and no longer stops when the app leaves the screen.
 > - **Auto-open on connect.** When an iPhone/Mac starts mirroring, the player screen comes up by itself and closes again when the session ends.
 > - **No grey start.** Frames from the last keyframe are buffered until the decoder is ready, so a session started in the background shows a picture immediately.
-> - **Network resilience.** Start is retried until Wi-Fi is up after boot; the receiver restarts if the IPv4 address changes.
-> - **Fix: invisible on MediaTek TVs.** mDNS now advertises on the default network's address instead of the first interface (Wi-Fi Direct `p2p0` was picked before).
+> - **Network resilience.** Start is retried until Wi-Fi is up after boot; the receiver restarts when the physical network reconnects or its IPv4 address changes. VPN interfaces are never advertised, and the RTSP port is fully released before a restart.
+> - **Fix: invisible on MediaTek TVs.** mDNS now advertises on the local Wi-Fi/Ethernet address instead of the first interface (Wi-Fi Direct `p2p0` was picked before).
 > - **Privacy.** FairPlay / pairing keys are no longer written to logcat.
 > - **Security.** Netty bumped 4.1.94 → 4.1.140.
 >

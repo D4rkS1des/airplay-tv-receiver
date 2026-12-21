@@ -8,9 +8,9 @@ import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
 import android.net.ConnectivityManager;
-import android.net.LinkAddress;
 import android.net.LinkProperties;
 import android.net.Network;
+import android.net.NetworkRequest;
 import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Handler;
@@ -25,7 +25,6 @@ import com.airplay.android.server.AirPlayServer;
 import com.github.serezhka.jap2lib.AirPlay;
 import com.github.serezhka.jap2lib.AirPlayBonjour;
 
-import java.net.Inet4Address;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -103,11 +102,13 @@ public class AirPlayService extends Service {
     public int onStartCommand(Intent intent, int flags, int startId) {
         String serverName = resolveServiceName(this);
         String deviceId = resolveDeviceId(this);
+        configuredServerName = serverName;
+        configuredDeviceId = deviceId;
         startForeground(NOTIFICATION_ID, buildNotification(serverName + " · starting"));
 
         sWanted = true;
         acquireLocks();
-        watchNetwork(serverName, deviceId);
+        watchNetwork();
         LIFECYCLE.submit(() -> startServer(serverName, deviceId));
         // Sticky: if the system ever kills the process for memory, it is brought back
         return START_STICKY;
@@ -176,15 +177,17 @@ public class AirPlayService extends Service {
             // this finishes simply waits on the same one-time build rather than starting a second.
             new Thread(AirPlay::prewarmCrypto, "airplay-crypto-prewarm").start();
 
-            Inet4Address address = defaultNetworkAddress();
-            if (address == null) {
-                throw new IllegalStateException("No default network with an IPv4 address yet");
+            LocalNetworkSelector.Endpoint endpoint = LocalNetworkSelector.find(
+                    getSystemService(ConnectivityManager.class));
+            if (endpoint == null) {
+                throw new IllegalStateException("No local Wi-Fi or Ethernet network with an IPv4 address yet");
             }
-            AirPlayBonjour.setPreferredAddress(address);
-            lastAddress = address.getHostAddress();
+            AirPlayBonjour.setPreferredAddress(endpoint.address);
+            lastEndpointKey = endpoint.key();
             server = new AirPlayServer(serverName, deviceId, 7000, 5000, new VideoCallback());
             server.start();
             sServer = server;
+            MAIN.removeCallbacks(retryStart);
             Log.i(TAG, "AirPlay server started as '" + serverName + "' (id " + deviceId + ")");
             updateNotification(serverName + " · ready");
         } catch (Exception e) {
@@ -196,7 +199,7 @@ public class AirPlayService extends Service {
                 try { server.stop(); } catch (Exception ignored) { /* best effort */ }
             }
             updateNotification(serverName + " · waiting for network");
-            scheduleRetry(serverName, deviceId);
+            scheduleRetry();
         }
     }
 
@@ -205,61 +208,110 @@ public class AirPlayService extends Service {
     /** True between onStartCommand and onDestroy: the receiver is supposed to be up. */
     private static volatile boolean sWanted;
 
-    private void scheduleRetry(String serverName, String deviceId) {
-        MAIN.postDelayed(() -> {
-            if (sWanted) LIFECYCLE.submit(() -> startServer(serverName, deviceId));
-        }, RETRY_DELAY_MS);
+    private final Runnable retryStart = new Runnable() {
+        @Override
+        public void run() {
+            if (sWanted) {
+                LIFECYCLE.submit(() -> startServer(configuredServerName, configuredDeviceId));
+            }
+        }
+    };
+
+    private void scheduleRetry() {
+        MAIN.removeCallbacks(retryStart);
+        MAIN.postDelayed(retryStart, RETRY_DELAY_MS);
     }
 
     private ConnectivityManager.NetworkCallback networkCallback;
-    /** IPv4 address of the default network last time we looked, to spot real changes. */
-    private volatile String lastAddress;
+    private String configuredServerName;
+    private String configuredDeviceId;
+    /** Physical network identity, interface and address used by the running server. */
+    private volatile String lastEndpointKey;
 
-    /** First IPv4 address on these link properties, or null. */
-    private static Inet4Address ipv4Of(LinkProperties props) {
-        if (props == null) return null;
-        for (LinkAddress la : props.getLinkAddresses()) {
-            if (la.getAddress() instanceof Inet4Address) return (Inet4Address) la.getAddress();
+    private static final long NETWORK_SETTLE_DELAY_MS = 750;
+    private static final long NETWORK_HEALTH_INTERVAL_MS = 30_000;
+
+    private final Runnable reconcileNetworks = new Runnable() {
+        @Override
+        public void run() {
+            LIFECYCLE.submit(AirPlayService.this::reconcileNetwork);
         }
-        return null;
+    };
+
+    private final Runnable networkHealthCheck = new Runnable() {
+        @Override
+        public void run() {
+            if (!sWanted) return;
+            LIFECYCLE.submit(AirPlayService.this::reconcileNetwork);
+            MAIN.postDelayed(this, NETWORK_HEALTH_INTERVAL_MS);
+        }
+    };
+
+    private void scheduleNetworkReconciliation() {
+        MAIN.removeCallbacks(reconcileNetworks);
+        MAIN.postDelayed(reconcileNetworks, NETWORK_SETTLE_DELAY_MS);
     }
 
-    /** IPv4 address of the system's default (active) network: the one the LAN reaches us on. */
-    private Inet4Address defaultNetworkAddress() {
-        ConnectivityManager cm = getSystemService(ConnectivityManager.class);
-        if (cm == null) return null;
-        Network active = cm.getActiveNetwork();
-        return active == null ? null : ipv4Of(cm.getLinkProperties(active));
+    /** Runs on {@link #LIFECYCLE}. */
+    private void reconcileNetwork() {
+        if (!sWanted) return;
+        LocalNetworkSelector.Endpoint endpoint = LocalNetworkSelector.find(
+                getSystemService(ConnectivityManager.class));
+        String endpointKey = endpoint == null ? null : endpoint.key();
+        if (endpointKey == null) {
+            if (sServer != null) {
+                Log.i(TAG, "Local network lost, stopping the receiver until it returns");
+                stopServer();
+                updateNotification(configuredServerName + " · waiting for network");
+            }
+            lastEndpointKey = null;
+            return;
+        }
+        if (sServer == null) {
+            startServer(configuredServerName, configuredDeviceId);
+            return;
+        }
+        if (!endpointKey.equals(lastEndpointKey)) {
+            Log.i(TAG, "Local network changed " + lastEndpointKey + " -> " + endpointKey
+                    + ", restarting the receiver");
+            stopServer();
+            startServer(configuredServerName, configuredDeviceId);
+        }
     }
 
     /**
-     * mDNS is bound to one address, so after a Wi-Fi reconnect with a new IP (or a switch
-     * between Ethernet and Wi-Fi) the receiver would keep advertising the old one and vanish from
-     * the AirPlay list. Restart it whenever the default network's IPv4 address changes.
+     * Watch every network, not just the default one. A VPN becomes the default when it connects,
+     * but AirPlay must stay on the underlying Wi-Fi/Ethernet network. Any physical reconnect is
+     * reconciled after a short settling delay, including one that receives the same IP as before.
      */
-    private void watchNetwork(String serverName, String deviceId) {
+    private void watchNetwork() {
         ConnectivityManager cm = getSystemService(ConnectivityManager.class);
         if (cm == null || networkCallback != null) return;
         networkCallback = new ConnectivityManager.NetworkCallback() {
             @Override
-            public void onLinkPropertiesChanged(Network network, LinkProperties props) {
-                Inet4Address ipv4 = ipv4Of(props);
-                if (ipv4 == null) return;
-                String address = ipv4.getHostAddress();
-                String previous = lastAddress;
-                lastAddress = address;
-                if (previous != null && !previous.equals(address)) {
-                    Log.i(TAG, "Network address changed " + previous + " -> " + address
-                            + ", restarting the receiver");
-                    LIFECYCLE.submit(() -> {
-                        stopServer();
-                        if (sWanted) startServer(serverName, deviceId);
-                    });
-                }
+            public void onAvailable(Network network) {
+                scheduleNetworkReconciliation();
+            }
+
+            @Override
+            public void onCapabilitiesChanged(Network network, android.net.NetworkCapabilities capabilities) {
+                scheduleNetworkReconciliation();
+            }
+
+            @Override
+            public void onLinkPropertiesChanged(Network network, LinkProperties properties) {
+                scheduleNetworkReconciliation();
+            }
+
+            @Override
+            public void onLost(Network network) {
+                scheduleNetworkReconciliation();
             }
         };
         try {
-            cm.registerDefaultNetworkCallback(networkCallback);
+            cm.registerNetworkCallback(new NetworkRequest.Builder().build(), networkCallback);
+            MAIN.removeCallbacks(networkHealthCheck);
+            MAIN.postDelayed(networkHealthCheck, NETWORK_HEALTH_INTERVAL_MS);
         } catch (Exception e) {
             Log.w(TAG, "Could not watch the network", e);
             networkCallback = null;
@@ -268,9 +320,10 @@ public class AirPlayService extends Service {
 
     /** Runs on {@link #LIFECYCLE}. */
     private static void stopServer() {
-        if (sServer == null) return;
-        sServer.stop();
+        AirPlayServer server = sServer;
         sServer = null;
+        if (server == null) return;
+        server.stop();
         Log.i(TAG, "AirPlay server stopped");
     }
 
@@ -278,20 +331,26 @@ public class AirPlayService extends Service {
         WifiManager wifi = (WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
         if (wifi != null) {
             // mDNS is multicast: without this lock the Wi-Fi stack drops the packets
-            multicastLock = wifi.createMulticastLock("airplay_mdns");
-            multicastLock.setReferenceCounted(false);
-            multicastLock.acquire();
+            if (multicastLock == null) {
+                multicastLock = wifi.createMulticastLock("airplay_mdns");
+                multicastLock.setReferenceCounted(false);
+            }
+            if (!multicastLock.isHeld()) multicastLock.acquire();
 
-            wifiLock = wifi.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "airplay_wifi");
-            wifiLock.setReferenceCounted(false);
-            wifiLock.acquire();
+            if (wifiLock == null) {
+                wifiLock = wifi.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "airplay_wifi");
+                wifiLock.setReferenceCounted(false);
+            }
+            if (!wifiLock.isHeld()) wifiLock.acquire();
         }
 
         PowerManager power = (PowerManager) getSystemService(Context.POWER_SERVICE);
         if (power != null) {
-            wakeLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "airplay:receiver");
-            wakeLock.setReferenceCounted(false);
-            wakeLock.acquire();
+            if (wakeLock == null) {
+                wakeLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "airplay:receiver");
+                wakeLock.setReferenceCounted(false);
+            }
+            if (!wakeLock.isHeld()) wakeLock.acquire();
         }
         Log.i(TAG, "Locks acquired (multicast/wifi/wake)");
     }
