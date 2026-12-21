@@ -74,7 +74,7 @@ final class LocalNetworkSelector {
         final Inet4Address address;
         private final boolean active;
         private final boolean vpn;
-        private final boolean wifi;
+        final boolean wifi;
         private final boolean ethernet;
 
         Endpoint(String networkId, String interfaceName, Inet4Address address, boolean active,

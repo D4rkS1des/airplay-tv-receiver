@@ -7,6 +7,8 @@
 > - **Always available.** The receiver runs as a foreground service from boot (`BOOT_COMPLETED`, `MY_PACKAGE_REPLACED`, `START_STICKY`) and no longer stops when the app leaves the screen.
 > - **Auto-open on connect.** When an iPhone/Mac starts mirroring, the player screen comes up by itself and closes again when the session ends.
 > - **No grey start.** Frames from the last keyframe are buffered until the decoder is ready, so a session started in the background shows a picture immediately.
+> - **Power use.** Idle Wi-Fi discovery keeps only a multicast lock. Streaming holds a CPU lock and requests high-performance Wi-Fi on a wireless LAN. Ethernet uses no Wi-Fi locks. Standby discovery defaults to on, subject to firmware sleep behavior. Disable it in Arc Launcher to pause idle discovery while the screen is off.
+> - **Control center.** The same-signed Arc Launcher can read status and the latest start reason for this process, restart the receiver or change standby discovery via the signature-protected control provider.
 > - **Receiver status.** The app and notification share the service state. Opening the app again preserves the current status.
 > - **Wake recovery.** Screen-on refreshes Bonjour without stopping RTSP on an unchanged LAN. A separate 30-second check monitors the listener and local mDNS registrations even if Android network callbacks are unavailable. Local checks cannot guarantee visibility on a sender.
 > - **Network resilience.** Start is retried until Wi-Fi is up after boot; the receiver restarts when the physical network reconnects or its IPv4 address changes. VPN interfaces are never advertised, and the RTSP port is fully released before a restart.

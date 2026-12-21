@@ -1,6 +1,7 @@
 package com.airplay.android;
 
 public interface VideoCallbackInterface {
+    default void onAudioEnded() {}
     default void onSessionEnded() {}
     void onVideo(byte[] video, long ptsUs);
     void onVideoFormat(int width, int height);

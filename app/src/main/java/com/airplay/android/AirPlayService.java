@@ -60,7 +60,9 @@ public class AirPlayService extends Service {
     private AirPlayServer receiver;
     private volatile VideoCallback session;
     private boolean refreshPending;
-    private static ReceiverState current = ReceiverState.STOPPED;
+    static volatile String lastReason = "START";
+    private volatile boolean wifiEndpoint;
+    private static volatile ReceiverState current = ReceiverState.STOPPED;
     interface Listener { void changed(ReceiverState state); }
     private static final java.util.Set<Listener> listeners = new java.util.HashSet<>();
 
@@ -82,8 +84,9 @@ public class AirPlayService extends Service {
             return;
         }
         if (!wanted && state != ReceiverState.STOPPED) return;
-        if (state == current && state == ReceiverState.WAITING) return;
+        if (state == current && (state == ReceiverState.WAITING || state == ReceiverState.SLEEPING)) return;
         current = state;
+        updateLocks();
         if (wanted) updateNotification(notificationText());
         for (Listener listener : new java.util.ArrayList<>(listeners)) listener.changed(state);
     }
@@ -96,7 +99,8 @@ public class AirPlayService extends Service {
 
     private final BroadcastReceiver wakeReceiver = new BroadcastReceiver() {
         @Override public void onReceive(Context context, Intent intent) {
-            LIFECYCLE.execute(() -> refreshPending = true);
+            if (Intent.ACTION_SCREEN_ON.equals(intent.getAction()))
+                LIFECYCLE.execute(() -> refreshPending = true);
             scheduleNetworkReconciliation();
         }
     };
@@ -106,6 +110,10 @@ public class AirPlayService extends Service {
     private PowerManager.WakeLock wakeLock;
 
     /** Starts (or re-asserts) the receiver from any context: activity, boot receiver, etc. */
+    static void restart(Context context) {
+        context.startForegroundService(new Intent(context, AirPlayService.class).setAction("restart"));
+    }
+
     public static void start(Context context) {
         Intent intent = new Intent(context, AirPlayService.class);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -122,7 +130,9 @@ public class AirPlayService extends Service {
         super.onCreate();
         sAppContext = getApplicationContext();
         createNotificationChannel();
-        registerReceiver(wakeReceiver, new IntentFilter(Intent.ACTION_SCREEN_ON));
+        IntentFilter screens = new IntentFilter(Intent.ACTION_SCREEN_ON);
+        screens.addAction(Intent.ACTION_SCREEN_OFF);
+        registerReceiver(wakeReceiver, screens);
     }
 
     /**
@@ -151,12 +161,22 @@ public class AirPlayService extends Service {
         }
         current = current.onStartCommand();
         startForeground(NOTIFICATION_ID, buildNotification(notificationText()));
-        if (wanted) return START_STICKY;
+        boolean manual = intent != null && "restart".equals(intent.getAction());
+        if (wanted) {
+            if (manual) LIFECYCLE.execute(() -> {
+                if (!wanted) return;
+                lastReason = "MANUAL";
+                publish(ReceiverState.STARTING);
+                stopServer();
+                reconcileNetwork();
+            });
+            return START_STICKY;
+        }
+        lastReason = manual ? "MANUAL" : "START";
 
         wanted = true;
         publish(ReceiverState.STARTING);
         mainHandler.postDelayed(networkHealthCheck, NETWORK_HEALTH_INTERVAL_MS);
-        acquireLocks();
         watchNetwork();
         LIFECYCLE.execute(this::reconcileNetwork);
         // Sticky: if the system ever kills the process for memory, it is brought back
@@ -216,6 +236,7 @@ public class AirPlayService extends Service {
         if (!wanted) return;
         String serverName = configuredServerName;
         String deviceId = configuredDeviceId;
+        wifiEndpoint = endpoint.wifi;
         publish(ReceiverState.STARTING);
         AirPlayServer server = null;
         try {
@@ -300,6 +321,16 @@ public class AirPlayService extends Service {
     private void reconcileNetwork() {
         if (!wanted) return;
         try {
+            if (!getSharedPreferences("power", 0).getBoolean("standby", true)
+                    && !getSystemService(PowerManager.class).isInteractive()
+                    && (session == null || !session.streaming)) {
+                wifiEndpoint = false;
+                if (receiver != null) lastReason = "WAKE";
+                stopServer();
+                publish(ReceiverState.SLEEPING);
+                mainHandler.removeCallbacks(retryStart);
+                return;
+            }
             LocalNetworkSelector.Endpoint endpoint = LocalNetworkSelector.find(
                     getSystemService(ConnectivityManager.class));
             ReceiverState.Action action = ReceiverState.decide(
@@ -308,11 +339,14 @@ public class AirPlayService extends Service {
                     refreshPending || (receiver != null && !receiver.isRegistered()));
             switch (action) {
                 case WAIT:
+                    if (receiver != null) lastReason = "RECONNECT";
+                    wifiEndpoint = false;
                     publish(ReceiverState.WAITING);
                     stopServer();
                     scheduleRetry();
                     break;
                 case RESTART:
+                    lastReason = endpoint.key().equals(lastEndpointKey) ? "RTSP" : "LAN";
                     publish(ReceiverState.STARTING);
                     stopServer();
                     startServer(endpoint);
@@ -373,6 +407,7 @@ public class AirPlayService extends Service {
     /** Runs on {@link #LIFECYCLE}. */
     private void stopServer() {
         session = null;
+        if (receiver != null) mainHandler.post(this::updateLocks);
         AirPlayServer server = receiver;
         receiver = null;
         if (server == null) return;
@@ -380,9 +415,15 @@ public class AirPlayService extends Service {
         Log.i(TAG, "AirPlay server stopped");
     }
 
-    private void acquireLocks() {
+    // Called on the main looper. Discovery needs multicast only on Wi-Fi.
+    private void updateLocks() {
+        VideoCallback active = session;
+        LockPolicy policy = new LockPolicy(wanted && wifiEndpoint, wanted && active != null && active.streaming);
+        if (!policy.multicast && multicastLock != null && multicastLock.isHeld()) multicastLock.release();
+        if (!policy.highPerformance && wifiLock != null && wifiLock.isHeld()) wifiLock.release();
+        if (!policy.cpu && wakeLock != null && wakeLock.isHeld()) wakeLock.release();
         WifiManager wifi = (WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
-        if (wifi != null) {
+        if (policy.multicast && wifi != null) {
             // mDNS is multicast: without this lock the Wi-Fi stack drops the packets
             if (multicastLock == null) {
                 multicastLock = wifi.createMulticastLock("airplay_mdns");
@@ -390,22 +431,21 @@ public class AirPlayService extends Service {
             }
             if (!multicastLock.isHeld()) multicastLock.acquire();
 
-            if (wifiLock == null) {
+            if (policy.highPerformance && wifiLock == null) {
                 wifiLock = wifi.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "airplay_wifi");
                 wifiLock.setReferenceCounted(false);
             }
-            if (!wifiLock.isHeld()) wifiLock.acquire();
+            if (policy.highPerformance && !wifiLock.isHeld()) wifiLock.acquire();
         }
 
         PowerManager power = (PowerManager) getSystemService(Context.POWER_SERVICE);
-        if (power != null) {
+        if (policy.cpu && power != null) {
             if (wakeLock == null) {
                 wakeLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "airplay:receiver");
                 wakeLock.setReferenceCounted(false);
             }
             if (!wakeLock.isHeld()) wakeLock.acquire();
         }
-        Log.i(TAG, "Locks acquired (multicast/wifi/wake)");
     }
 
     private void releaseLocks() {
@@ -475,16 +515,23 @@ public class AirPlayService extends Service {
     private final class VideoCallback implements VideoCallbackInterface {
         volatile boolean streaming;
 
-        private void setStreaming(boolean active) {
+        private volatile boolean video, audio;
+        private synchronized void setMedia(boolean isVideo, boolean running) {
+            if (isVideo) video = running;
+            else audio = running;
+            boolean active = video || audio;
             if (streaming == active) return;
             streaming = active;
             mainHandler.post(() -> {
                 ReceiverState next = current.onStreamChanged(streaming);
-                if (session == this && current != next) publish(next);
+                if (session != this) return;
+                if (current != next) publish(next);
+                else updateLocks();
             });
         }
 
-        @Override public void onSessionEnded() { setStreaming(false); }
+        @Override public void onSessionEnded() { setMedia(true, false); }
+        @Override public void onAudioEnded() { setMedia(false, false); }
 
         @Override
         public void onVideo(byte[] video, long ptsUs) {
@@ -499,6 +546,7 @@ public class AirPlayService extends Service {
 
         @Override
         public void onAudio(byte[] audio, long rtpTime) {
+            if (!this.audio) setMedia(false, true);
             VideoHolder.onAudioData(audio, rtpTime);
         }
 
@@ -509,7 +557,7 @@ public class AirPlayService extends Service {
 
         @Override
         public void onSpsPps(byte[] spsPps) {
-            setStreaming(true);
+            setMedia(true, true);
             VideoHolder.onSpsPpsData(spsPps);
             bringUiForward();
         }

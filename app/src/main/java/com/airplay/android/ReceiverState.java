@@ -1,7 +1,7 @@
 package com.airplay.android;
 
 enum ReceiverState {
-    STOPPED(R.string.status_idle), WAITING(R.string.status_waiting),
+    STOPPED(R.string.status_idle), SLEEPING(R.string.status_sleeping), WAITING(R.string.status_waiting),
     STARTING(R.string.status_starting), READY(R.string.status_running),
     STREAMING(R.string.status_connected), ERROR(R.string.status_error);
 

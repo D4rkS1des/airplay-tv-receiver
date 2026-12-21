@@ -22,4 +22,5 @@
     <string name="status_waiting">Waiting for network</string>
     <string name="status_starting">Starting</string>
     <string name="status_error">Receiver error · retrying</string>
+    <string name="status_sleeping">Paused while screen is off</string>
 </resources>

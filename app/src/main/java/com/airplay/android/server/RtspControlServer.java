@@ -166,6 +166,7 @@ public class RtspControlServer {
             control = audioControlServer;
             audioControlServer = null;
         }
+        callback.onAudioEnded();
         if (audio == null && control == null) return;
         Log.i(TAG, "Ending the audio session");
         if (audio != null) audio.stop();
